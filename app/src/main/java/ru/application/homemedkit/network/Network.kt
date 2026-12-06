@@ -8,21 +8,16 @@ import io.ktor.client.content.ProgressListener
 import io.ktor.client.engine.android.Android
 import io.ktor.client.plugins.*
 import io.ktor.client.plugins.auth.Auth
-import io.ktor.client.plugins.auth.authProvider
-import io.ktor.client.plugins.auth.providers.BearerAuthProvider
 import io.ktor.client.plugins.auth.providers.BearerTokens
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.request.*
-import io.ktor.client.request.forms.formData
 import io.ktor.client.request.forms.submitForm
-import io.ktor.client.request.forms.submitFormWithBinaryData
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.*
+import io.ktor.http.content.OutgoingContent
 import io.ktor.serialization.kotlinx.json.json
-import io.ktor.util.cio.use
-import io.ktor.util.cio.writeChannel
+import io.ktor.util.cio.readChannel
 import io.ktor.util.network.UnresolvedAddressException
-import io.ktor.utils.io.copyAndClose
 import io.ktor.utils.io.jvm.javaio.copyTo
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -42,6 +37,8 @@ import ru.application.homemedkit.network.models.auth.UploadLink
 import ru.application.homemedkit.utils.*
 import ru.application.homemedkit.utils.di.Preferences
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 import kotlin.io.encoding.Base64
 import kotlin.time.Duration.Companion.milliseconds
@@ -84,16 +81,26 @@ object Network {
         }
     }
 
-    private val yandexClient by lazy {
+    private val yandexDirectClient by lazy {
         defaultClient.config {
+            install(HttpTimeout) {
+                connectTimeoutMillis = 15_000L
+                socketTimeoutMillis = 30_000L
+                requestTimeoutMillis = 30_000L
+            }
+        }
+    }
+
+    private val yandexClient by lazy {
+        yandexDirectClient.config {
             defaultRequest {
                 url("https://cloud-api.yandex.net/v1/disk/")
             }
 
             install(Auth) {
                 yandex {
-                    sendWithoutRequest = { request ->
-                        request.url.host == "oauth.yandex.ru"
+                    sendWithoutRequest = { url ->
+                        url.protocol == URLProtocol.HTTPS && url.host == "cloud-api.yandex.net"
                     }
 
                     loadTokens {
@@ -104,11 +111,7 @@ object Network {
 
                     refreshTokens {
                         oldTokens?.refreshToken?.let { refreshToken ->
-                            val newToken = Yandex.refreshToken(refreshToken) {
-                                markAsRefreshTokenRequest()
-                            }
-
-                            newToken?.let {
+                            Yandex.refreshToken(refreshToken)?.let {
                                 BearerTokens(it.accessToken, it.refreshToken)
                             }
                         }
@@ -246,42 +249,37 @@ object Network {
 
         suspend fun getToken(code: String): Token? {
             val verifier = Preferences.codeVerifier ?: return null
-            val encoded = Base64.encode("$CLIENT_ID_YANDEX:$CLIENT_SECRET_YANDEX".encodeToByteArray())
 
             return try {
-                defaultClient.submitForm(
+                val response = yandexDirectClient.submitForm(
                     url = TOKEN_URL_YANDEX,
-                    block = { header(HttpHeaders.Authorization, "Basic $encoded") },
                     formParameters = parameters {
                         append("grant_type", "authorization_code")
                         append("code", code)
                         append("code_verifier", verifier)
+                        append("client_id", CLIENT_ID_YANDEX)
                     }
-                ).body<Token>()
+                )
+                if (response.status.isSuccess()) response.body<Token>() else null
             } catch (_: Exception) {
+                currentCoroutineContext().ensureActive()
                 null
             } finally {
                 Preferences.removeCodeVerifier()
             }
         }
 
-        suspend fun refreshToken(refreshToken: String, builder: HttpRequestBuilder.() -> Unit): Token? = mutex.withLock {
-            with(Preferences.token) {
-                if (this != null && this.refreshToken != refreshToken) {
-                    return@withLock this
-                }
-            }
+        suspend fun refreshToken(refreshToken: String): Token? = mutex.withLock {
+            val currentToken = Preferences.token ?: return@withLock null
+            if (currentToken.refreshToken != refreshToken) return@withLock currentToken
 
             val encoded = Base64.encode("$CLIENT_ID_YANDEX:$CLIENT_SECRET_YANDEX".encodeToByteArray())
 
             repeat(3) { attempt ->
                 try {
-                    val response = defaultClient.submitForm(
+                    val response = yandexDirectClient.submitForm(
                         url = TOKEN_URL_YANDEX,
-                        block = {
-                            builder()
-                            header(HttpHeaders.Authorization, "Basic $encoded")
-                        },
+                        block = { header(HttpHeaders.Authorization, "Basic $encoded") },
                         formParameters = parameters {
                             append("grant_type", "refresh_token")
                             append("refresh_token", refreshToken)
@@ -290,13 +288,15 @@ object Network {
 
                     if (response.status.isSuccess()) {
                         val newToken = response.body<Token>()
-                        Preferences.saveToken(newToken)
+                        withContext(Dispatchers.IO) { Preferences.saveToken(newToken) }
                         return@withLock newToken
                     } else if (response.status == HttpStatusCode.BadRequest || response.status == HttpStatusCode.Unauthorized) {
-                        Preferences.saveToken(Token.empty)
+                        withContext(Dispatchers.IO) { Preferences.saveToken(Token.empty) }
                         return@withLock null
                     }
                 } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (e is CancellationException) throw e
                     if (e !is IOException || attempt == 2) {
                         return@withLock null
                     }
@@ -308,21 +308,27 @@ object Network {
             return@withLock null
         }
 
-        fun clearToken() = yandexClient.authProvider<BearerAuthProvider>()?.clearToken()
+        suspend fun saveToken(token: Token) = mutex.withLock {
+            withContext(Dispatchers.IO) { Preferences.saveToken(token) }
+        }
+
+        suspend fun clearToken() = saveToken(Token.empty)
 
         suspend fun checkConnection() = try {
             val request = yandexClient.request { method = HttpMethod.Get }
 
             request.status == HttpStatusCode.OK
         } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
             false
         }
 
         suspend fun getAvailableSpace() = try {
-            val diskInfo = yandexClient.request { method = HttpMethod.Get }.body<Disk>()
+            (val totalSpace, val usedSpace) = yandexClient.request { method = HttpMethod.Get }.body<Disk>()
 
-            (diskInfo.totalSpace - diskInfo.usedSpace)
+            (totalSpace - usedSpace)
         } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
             -1L
         }
 
@@ -333,79 +339,91 @@ object Network {
 
             request.status == HttpStatusCode.Created
         } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
             false
         }
 
-        suspend fun getFileMetadata(path: String) = try {
-            val fileMetadata = yandexClient.get("resources") {
-                parameter("path", path)
-            }.body<FileMetadata>()
+        suspend fun getFileMetadata(path: String): FileMetadata.FileMetadataSimple? =
+            getResourceMetadata(path)?.mapper()
 
-            fileMetadata.mapper()
-        } catch (_: Exception) {
-            null
+        suspend fun getImagesMetadata(path: String = "homemeds/images"): List<FileMetadata> =
+            getResourceMetadata(path)?.embedded?.items.orEmpty()
+
+        private suspend fun getResourceMetadata(path: String): FileMetadata? {
+            val response = yandexClient.get("resources") {
+                parameter("path", path)
+            }
+
+            return when (response.status) {
+                HttpStatusCode.OK -> response.body<FileMetadata>()
+                HttpStatusCode.NotFound -> null
+                else -> throw IOException()
+            }
         }
 
-        suspend fun getImagesMetadata(path: String = "homemeds/images") = try {
-            val folder = yandexClient.get("resources") {
-                parameter("path", path)
-            }.body<FileMetadata>()
-
-            folder.embedded?.items
-        } catch (_: Exception) {
-            null
-        }
-
-        suspend fun uploadFile(path: String, file: File, overwrite: Boolean = true): Boolean {
+        suspend fun uploadFile(path: String, file: File, overwrite: Boolean = true): Unit = withContext(Dispatchers.IO) {
             val response = yandexClient.get("resources/upload") {
                 parameter("path", path)
                 parameter("overwrite", overwrite)
             }
+            if (response.status != HttpStatusCode.OK) {
+                throw IOException()
+            }
 
-            if (response.status == HttpStatusCode.OK) {
-                val uploadLink = response.body<UploadLink>()
-
-                val upload = yandexClient.submitFormWithBinaryData(
-                    url = uploadLink.href,
-                    formData = formData {
-                        append("file", file.readBytes())
-                    }
-                )
-
-                return if (upload.status == HttpStatusCode.Created) {
-                    true
-                } else {
-                    throw IOException()
-                }
-            } else {
+            val uploadLink = response.body<UploadLink>()
+            val upload = yandexDirectClient.put(uploadLink.httpsUrl()) {
+                timeout { requestTimeoutMillis = 120_000L }
+                setBody(object : OutgoingContent.ReadChannelContent() {
+                    override val contentType = ContentType.Application.OctetStream
+                    override val contentLength = file.length()
+                    override fun readFrom() = file.readChannel()
+                })
+            }
+            if (upload.status != HttpStatusCode.Created && upload.status != HttpStatusCode.Accepted) {
                 throw IOException()
             }
         }
 
-        suspend fun downloadFile(path: String, file: File) = try {
+        suspend fun downloadFile(path: String, file: File): Unit = withContext(Dispatchers.IO) {
             val response = yandexClient.get("resources/download") {
                 parameter("path", path)
             }
+            if (response.status != HttpStatusCode.OK) {
+                throw IOException()
+            }
 
-            if (response.status == HttpStatusCode.OK) {
-                val downloadLink = response.body<UploadLink>()
-
-                val fileResponse = yandexClient.get(downloadLink.href)
-
-                if (fileResponse.status == HttpStatusCode.OK) {
-                    file.writeChannel().use {
-                        fileResponse.bodyAsChannel().copyAndClose(this)
+            val downloadLink = response.body<UploadLink>()
+            val target = file.absoluteFile
+            val temporary = File.createTempFile("yandex-download-", ".tmp", target.parentFile)
+            try {
+                yandexDirectClient.prepareGet(downloadLink.httpsUrl()) {
+                    timeout { requestTimeoutMillis = 120_000L }
+                }.execute { fileResponse ->
+                    if (fileResponse.status != HttpStatusCode.OK) {
+                        throw IOException()
                     }
 
-                    true
-                } else {
-                    false
+                    val channel = fileResponse.bodyAsChannel()
+                    temporary.outputStream().use { channel.copyTo(it) }
+                    channel.closedCause?.let { throw it }
+
+                    val size = fileResponse.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                    if (size != null && temporary.length() != size) {
+                        throw IOException()
+                    }
                 }
-            } else {
-                false
+
+                currentCoroutineContext().ensureActive()
+                Files.move(temporary.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                temporary.delete()
             }
-        } catch (_: Exception) {
-            false
+        }
+
+        private fun UploadLink.httpsUrl(): Url {
+            val url = Url(href)
+            if (url.protocol != URLProtocol.HTTPS) throw IOException()
+            return url
         }
     }
 }

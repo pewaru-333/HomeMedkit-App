@@ -8,17 +8,21 @@ plugins {
 
 android {
     namespace = "ru.application.homemedkit"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "ru.application.homemedkit"
         minSdk = 26
         targetSdk = 37
-        versionCode = 79
-        versionName = "1.10.0"
+        versionCode = 80
+        versionName = "1.10.1"
 
         ndk {
-            abiFilters.addAll(listOf("arm64-v8a", "armeabi-v7a"))
+            abiFilters.addAll(arrayOf("arm64-v8a", "armeabi-v7a"))
         }
     }
 
@@ -48,12 +52,6 @@ room {
     schemaDirectory("$projectDir/schemas")
 }
 
-kotlin {
-    compilerOptions {
-        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_25)
-    }
-}
-
 dependencies {
     // ==================== Android ====================
     implementation(platform(libs.androidx.compose.bom))
@@ -65,7 +63,6 @@ dependencies {
     // ==================== Room ====================
     ksp(libs.androidx.room.compiler)
     implementation(libs.androidx.room.runtime)
-    implementation(libs.androidx.room.ktx)
 
     // ==================== Network ====================
     implementation(libs.bundles.ktor)

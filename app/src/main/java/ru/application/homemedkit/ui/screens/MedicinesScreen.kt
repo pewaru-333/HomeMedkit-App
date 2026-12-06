@@ -65,11 +65,8 @@ fun MedicinesScreen(model: MedicinesViewModel = viewModel(), onNavigate: (Screen
 
     val showFab by remember(lazyState, isListEmpty) {
         derivedStateOf {
-            val info = lazyState.layoutInfo
-            val isScrollable = lazyState.canScrollBackward || lazyState.canScrollForward
-            val isLastVisible = info.visibleItemsInfo.lastOrNull()?.index == info.totalItemsCount - 1
-
-            isListEmpty || (!lazyState.isScrollInProgress && (!isScrollable || !isLastVisible))
+            val isAtScrollableEnd = lazyState.canScrollBackward && !lazyState.canScrollForward
+            isListEmpty || (!lazyState.isScrollInProgress && !isAtScrollableEnd)
         }
     }
 

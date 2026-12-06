@@ -41,6 +41,15 @@ interface TakenDAO : BaseDAO<IntakeTaken> {
     @Query("UPDATE intakes_taken SET taken = :taken, inFact = :inFact WHERE takenId = :id")
     suspend fun setTaken(id: Long, taken: Boolean, inFact: Long)
 
+    @Query(
+        """
+        UPDATE intakes_taken
+        SET taken = 1, notified = 1, inFact = :inFact
+        WHERE takenId = :takenId AND taken = 0
+        """
+    )
+    suspend fun setTakenInFullScreen(takenId: Long, inFact: Long): Int
+
     @Query("UPDATE intakes_taken SET notified = 1 WHERE takenId = :id")
     suspend fun setNotified(id: Long)
 

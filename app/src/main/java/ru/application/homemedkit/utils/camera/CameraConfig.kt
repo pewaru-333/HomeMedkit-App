@@ -206,13 +206,6 @@ class CameraConfig(private val context: Context, private val useCase: UseCases) 
         current.cameraControl.setZoomRatio(ratio.coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio))
     }
 
-    fun setZoom(zoom: Float) {
-        val current = camera ?: return
-        val state = current.cameraInfo.zoomState.value ?: return
-
-        current.cameraControl.setZoomRatio((state.zoomRatio * zoom).coerceIn(state.minZoomRatio, state.maxZoomRatio))
-    }
-
     fun toggleTorch() {
         val current = camera ?: return
         if (current.cameraInfo.hasFlashUnit()) {

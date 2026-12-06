@@ -6,6 +6,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.viewModelScope
 import androidx.work.ExistingWorkPolicy
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -14,7 +16,6 @@ import kotlinx.coroutines.launch
 import ru.application.homemedkit.R
 import ru.application.homemedkit.network.AuthStatus
 import ru.application.homemedkit.network.Network
-import ru.application.homemedkit.network.models.auth.Token
 import ru.application.homemedkit.utils.BLANK
 import ru.application.homemedkit.utils.Formatter
 import ru.application.homemedkit.utils.ResourceText
@@ -73,12 +74,18 @@ class AuthViewModel(private val code: String?) : BaseViewModel<AuthStatus, Unit>
             val token = Network.Yandex.getToken(code)
 
             if (token != null) {
-                Preferences.saveToken(token)
+                Network.Yandex.saveToken(token)
                 Preferences.setAuthYandex(true)
 
                 updateState { AuthStatus.Success }
 
-                val fileMetadata = Network.Yandex.getFileMetadata("/homemeds/data/medicines.json")
+                val fileMetadata = try {
+                    Network.Yandex.getFileMetadata("/homemeds/data/medicines.json")
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    _snackbarEvent.send(ResourceText.StringResource(R.string.text_sync_error))
+                    return@launch
+                }
                 if (fileMetadata != null) {
                     showSyncModeDialog = true
                 } else {
@@ -130,7 +137,6 @@ class AuthViewModel(private val code: String?) : BaseViewModel<AuthStatus, Unit>
 
             Network.Yandex.clearToken()
 
-            Preferences.saveToken(Token.empty)
             Preferences.setAuthYandex(false)
             Preferences.setAutoSync(false)
             Preferences.updateSyncMillis(-1L)

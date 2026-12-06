@@ -1,14 +1,14 @@
 package ru.application.homemedkit.utils
 
 import android.icu.text.DecimalFormat
-import androidx.compose.ui.text.intl.Locale
+import android.os.LocaleList
 import java.time.*
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 
 object Formatter {
     private val locale: java.util.Locale
-        get() = Locale.current.platformLocale
+        get() = LocaleList.getDefault()[0]
 
     private val formatter = DecimalFormat.getInstance(locale).apply {
         maximumFractionDigits = 4

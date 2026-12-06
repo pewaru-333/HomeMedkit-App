@@ -333,7 +333,7 @@ private fun Amount(state: IntakeState, event: (IntakeEvent) -> Unit) =
                         outputTransformation = DecimalAmountOutputTransformation,
                         colors = TextFieldListItemColors,
                         inputTransformation = InputTransformation
-                            .maxLength(8)
+                            .maxLengthReject(8)
                             .then(DecimalAmountInputTransformation),
                     )
                 }

@@ -7,6 +7,8 @@ import android.webkit.MimeTypeMap
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.io.IOException
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
@@ -25,214 +27,163 @@ import ru.application.homemedkit.utils.extensions.md5
 import java.io.File
 
 class SyncWorker(val context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result {
+    private val imageTransfers = Semaphore(3)
+
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val mode = when (val name = inputData.getString(SYNC_MODE)) {
             null -> SyncMode.AUTO
             else -> SyncMode.valueOf(name)
         }
 
-        return try {
+        try {
             when (mode) {
                 SyncMode.FORCE_DOWNLOAD -> download()
-                SyncMode.FORCE_UPLOAD -> upload(serializeData())
-                SyncMode.AUTO -> {
-                    val coroutineScope = CoroutineScope(Dispatchers.IO)
+                SyncMode.FORCE_UPLOAD, SyncMode.AUTO -> {
+                    val local = File.createTempFile("medicines-", ".json", context.cacheDir)
+                    try {
+                        val remote = coroutineScope {
+                            val metadata = if (mode == SyncMode.AUTO) {
+                                async { Network.Yandex.getFileMetadata(BACKUP_PATH) }
+                            } else {
+                                null
+                            }
 
-                    val getRemote = coroutineScope.async {
-                        Network.Yandex.getFileMetadata("/homemeds/data/medicines.json")
-                    }
-
-                    val getLocal = coroutineScope.async {
-                        serializeData()
-                    }
-
-                    val fileRemote = getRemote.await()
-                    val fileLocal = getLocal.await()
-
-                    if (fileRemote != null) {
-                        val localMd5 = fileLocal.md5()
-                        val remoteMd5 = fileRemote.md5
-
-                        if (localMd5.equals(remoteMd5, ignoreCase = true)) {
-                            fileLocal.delete()
-                            return Result.success()
+                            serializeData(local)
+                            metadata?.await()
                         }
 
-                        if (fileRemote.modified > Preferences.lastSyncMillis) {
-                            fileLocal.delete()
-                            download()
-                        } else {
-                            upload(fileLocal)
+                        if (remote != null && local.md5().equals(remote.md5, ignoreCase = true)) {
+                            return@withContext Result.success()
                         }
-                    } else {
-                        upload(fileLocal)
+
+                        if (remote != null && remote.modified > Preferences.lastSyncMillis) download()
+                        else upload(local)
+                    } finally {
+                        local.delete()
                     }
                 }
             }
 
             Preferences.updateSyncMillis()
             Result.success()
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
             Result.failure()
         }
     }
 
     private suspend fun upload(file: File) {
-        if (!Network.Yandex.checkConnection()) {
-            throw Exception()
+        val images = localImages()
+        val uploadList = if (images.isEmpty()) emptyList() else imagesToUpload(images)
+        val totalUploadSize = file.length() + uploadList.sumOf(File::length)
+        val availableSpace = Network.Yandex.getAvailableSpace()
+        if (availableSpace < 0L) {
+            throw IOException()
+        }
+        if (availableSpace < totalUploadSize + 1024 * 1024L) {
+            throw IOException()
         }
 
-        var imagesSizeBytes = 0L
-
-        val mimeTypeMap = MimeTypeMap.getSingleton()
-        val images = context.filesDir.listFiles { file ->
-            val mimeType = mimeTypeMap.getMimeTypeFromExtension(file.extension)
-            val isImage = mimeType != null && mimeType.startsWith(MimeType.IMAGES)
-
-            if (isImage) {
-                imagesSizeBytes += file.length()
-            }
-
-            isImage
-        }
-
-        try {
-            val totalUploadSize = file.length() + imagesSizeBytes
-            val availableSpace = Network.Yandex.getAvailableSpace()
-
-            if (availableSpace < (totalUploadSize + 1024 * 1024L)) {
-                throw Exception()
-            }
-
-            Network.Yandex.createFolder("/homemeds")
-            Network.Yandex.createFolder("/homemeds/data")
+        Network.Yandex.createFolder("/homemeds")
+        Network.Yandex.createFolder("/homemeds/data")
+        if (uploadList.isNotEmpty()) {
             Network.Yandex.createFolder("/homemeds/images")
+            uploadImages(uploadList)
+        }
+        Network.Yandex.uploadFile(BACKUP_PATH, file)
+    }
 
+    private suspend fun imagesToUpload(images: Array<out File>): List<File> {
+        val remoteImages = Network.Yandex.getImagesMetadata().associateBy(FileMetadata::name)
 
-            Network.Yandex.uploadFile("/homemeds/data/${file.name}", file)
-            if (!images.isNullOrEmpty()) {
-                uploadImages(images)
-            }
-        } catch (e: IOException) {
-            throw Exception(e)
-        } finally {
-            file.delete()
+        return images.filter { image ->
+            (val md5, val modified) = remoteImages[image.name]?.mapper() ?: return@filter true
+
+            image.lastModified() > modified && !image.md5().equals(md5, ignoreCase = true)
         }
     }
 
-    private suspend fun uploadImages(images: Array<File>) {
-        val remoteData = Network.Yandex.getImagesMetadata() ?: return
-        val remoteMap = remoteData.associateBy(FileMetadata::name)
-
-        val uploadList = images.filter { image ->
-            val remoteImage = remoteMap[image.name] ?: return@filter true
-
-            val localMd5 = image.md5()
-            val remote = remoteImage.mapper()
-
-            !localMd5.equals(remote.md5, true) && image.lastModified() > remote.modified
-        }
-
-        try {
-            supervisorScope {
-                val uploadJobs = uploadList.map { file ->
-                    async(Dispatchers.IO.limitedParallelism(3)) {
+    private suspend fun uploadImages(uploadList: List<File>) {
+        coroutineScope {
+            uploadList.map { file ->
+                async {
+                    imageTransfers.withPermit {
                         Network.Yandex.uploadFile("/homemeds/images/${file.name}", file)
                     }
                 }
-
-                uploadJobs.awaitAll()
-            }
-        } catch (e: IOException) {
-            throw Exception(e)
+            }.awaitAll()
         }
     }
 
-    private suspend fun downloadImages(images: Array<File>?) {
-        val remoteData = Network.Yandex.getImagesMetadata() ?: return
-        val localData = images?.associateBy { it.name.orEmpty() }
+    private suspend fun downloadImages() {
+        val remoteImages = Network.Yandex.getImagesMetadata()
+        val localByName = localImages().associateBy { it.name }
 
-        val downloadList = remoteData.filter { image ->
-            val localFile = localData?.get(image.name) ?: return@filter true
+        val downloadList = remoteImages.filter { image ->
+            val name = image.name ?: return@filter false
+            val localFile = localByName[name] ?: return@filter true
+            (val md5, val modified) = image.mapper()
 
-            val remote = image.mapper()
-            val localMd5 = localFile.md5()
-
-            !localMd5.equals(remote.md5, true) && remote.modified > localFile.lastModified()
+            modified > localFile.lastModified() && !localFile.md5().equals(md5, ignoreCase = true)
         }
 
-        try {
-            supervisorScope {
-                val downloadJobs = downloadList.map { image ->
-                    async(Dispatchers.IO.limitedParallelism(3)) {
-                        val name = image.name ?: return@async
-                        val file = File(context.filesDir, name)
+        coroutineScope {
+            downloadList.map { image ->
+                async {
+                    val name = image.name ?: return@async
+                    if (name.isEmpty() || name == "." || name == ".." || File(name).name != name) {
+                        throw IOException()
+                    }
+                    val file = File(context.filesDir, name)
 
+                    imageTransfers.withPermit {
                         Network.Yandex.downloadFile("/homemeds/images/$name", file)
-
-                        val remoteTime = image.mapper().modified
-                        file.setLastModified(remoteTime)
+                        file.setLastModified(image.mapper().modified)
                     }
                 }
-
-                downloadJobs.awaitAll()
-            }
-        } catch (e: IOException) {
-            throw Exception(e)
+            }.awaitAll()
         }
     }
 
-    private suspend fun download() {
-        val tempFile = File(context.cacheDir, "medicines_temp.json")
-        val downloadSuccess = Network.Yandex.downloadFile("/homemeds/data/medicines.json", tempFile)
-
-        if (downloadSuccess) {
-            val database = MedicineDatabase.getInstance(context)
-
-            try {
-                tempFile.inputStream().use { inputStream ->
-                    val backup = Json.decodeFromStream<BackupData<List<Medicine>>>(inputStream)
-
-                    if (backup.version > database.openHelper.readableDatabase.version) {
-                        throw Exception()
-                    }
-
-                    database.medicineDAO().syncMedicines(backup.data)
-                }
-            } catch (e: Exception) {
-                throw e
-            } finally {
-                tempFile.delete()
-            }
+    private suspend fun download() = withContext(Dispatchers.IO) {
+        val file = File.createTempFile("medicines-download-", ".json", context.cacheDir)
+        (val version, val data) = try {
+            Network.Yandex.downloadFile(BACKUP_PATH, file)
+            file.inputStream().use { Json.decodeFromStream<BackupData<List<Medicine>>>(it) }
+        } finally {
+            file.delete()
         }
 
-        val mimeTypeMap = MimeTypeMap.getSingleton()
-        val images = context.filesDir.listFiles { file ->
-            val mimeType = mimeTypeMap.getMimeTypeFromExtension(file.extension)
-
-            mimeType != null && mimeType.startsWith(MimeType.IMAGES)
-        }
-
-        downloadImages(images)
-    }
-
-    private suspend fun serializeData() = withContext(Dispatchers.IO) {
         val database = MedicineDatabase.getInstance(context)
-        val file = File(context.cacheDir, "medicines.json")
-        val medicines = database.medicineDAO().getAll()
-        val backupData = BackupData(
+        if (version > database.openHelper.readableDatabase.version) {
+            throw IOException()
+        }
+
+        downloadImages()
+        database.medicineDAO().syncMedicines(data)
+    }
+
+    private fun localImages(): Array<out File> {
+        val mimeTypeMap = MimeTypeMap.getSingleton()
+
+        return context.filesDir.listFiles { file ->
+            mimeTypeMap.getMimeTypeFromExtension(file.extension)?.startsWith(MimeType.IMAGES) == true
+        }.orEmpty()
+    }
+
+    private suspend fun serializeData(file: File) {
+        val database = MedicineDatabase.getInstance(context)
+        val backup = BackupData(
             version = database.openHelper.readableDatabase.version,
-            data = medicines
+            data = database.medicineDAO().getAll()
         )
 
-        try {
-            file.outputStream().buffered().use { outputStream ->
-                Json.encodeToStream(backupData, outputStream)
-            }
-        } catch (e: Exception) {
-            throw e
-        }
+        file.outputStream().buffered().use { Json.encodeToStream(backup, it) }
+    }
 
-        return@withContext file
+    private companion object {
+        private const val BACKUP_PATH = "/homemeds/data/medicines.json"
     }
 }

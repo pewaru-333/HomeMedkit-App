@@ -1,0 +1,2 @@
+— Fixed a (very rare) bug where the add medicine button was hidden if you could scroll further down the list.
+— Optimized the speed of loading and displaying images and icons.

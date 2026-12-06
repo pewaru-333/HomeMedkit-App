@@ -5,7 +5,10 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationManagerCompat
 import ru.application.homemedkit.data.MedicineDatabase
-import ru.application.homemedkit.utils.*
+import ru.application.homemedkit.utils.ACTION_CLOSE_ALL_FULL_SCREEN_INTENTS
+import ru.application.homemedkit.utils.IS_ENOUGH_IN_STOCK
+import ru.application.homemedkit.utils.TAKEN_ID
+import ru.application.homemedkit.utils.TYPE
 import ru.application.homemedkit.utils.extensions.goAsync
 
 class ActionGroupReceiver : BroadcastReceiver() {
@@ -13,22 +16,18 @@ class ActionGroupReceiver : BroadcastReceiver() {
         val database = MedicineDatabase.getInstance(context)
         val manager = NotificationManagerCompat.from(context)
 
-        manager.cancel(Int.MAX_VALUE)
         for (item in manager.activeNotifications) {
             if (item.packageName == context.packageName && item.notification.extras.containsKey(IS_ENOUGH_IN_STOCK)) {
-                val medicineId = item.notification.extras.getLong(ID)
                 val takenId = item.notification.extras.getLong(TAKEN_ID)
-                val amount = item.notification.extras.getDouble(BLANK)
+
+                if (intent.action == TYPE) database.confirmIntake(takenId)
+                else database.takenDAO().setNotified(takenId)
 
                 manager.cancel(takenId.toInt())
-                database.takenDAO().setNotified(takenId)
-                if (intent.action == TYPE) {
-                    database.takenDAO().setTaken(takenId, true, System.currentTimeMillis())
-                    database.medicineDAO().intakeMedicine(medicineId, amount)
-                }
             }
         }
 
+        manager.cancel(Int.MAX_VALUE)
         context.sendBroadcast(Intent(ACTION_CLOSE_ALL_FULL_SCREEN_INTENTS))
     }
 }

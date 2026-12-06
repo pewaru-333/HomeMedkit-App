@@ -3,8 +3,6 @@ package ru.application.homemedkit.ui.screens
 import androidx.camera.compose.CameraXViewfinder
 import androidx.camera.viewfinder.compose.MutableCoordinateTransformer
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
@@ -39,8 +37,8 @@ fun CameraPreview(config: CameraConfig, modifier: Modifier = Modifier, onCodeBou
                         val inverse = Matrix(transform.values.copyOf())
                         inverse.invert()
 
-                        val rect = inverse.map(Rect(crop.left + bounds.left * crop.width, crop.top + bounds.top * crop.height, crop.left + bounds.right * crop.width, crop.top + bounds.bottom * crop.height))
-                        Rect(rect.left / size.width, rect.top / size.height, rect.right / size.width, rect.bottom / size.height)
+                        (val left, val top, val right, val bottom) = inverse.map(Rect(crop.left + bounds.left * crop.width, crop.top + bounds.top * crop.height, crop.left + bounds.right * crop.width, crop.top + bounds.bottom * crop.height))
+                        Rect(left / size.width, top / size.height, right / size.width, bottom / size.height)
                             .intersect(Rect(0f, 0f, 1f, 1f))
                             .takeUnless(Rect::isEmpty)
                     }
@@ -63,9 +61,9 @@ fun CameraPreview(config: CameraConfig, modifier: Modifier = Modifier, onCodeBou
                         val width = size.width.toFloat()
                         val height = size.height.toFloat()
                         val half = min(width, height) * CameraConfig.SCAN_AREA_FRACTION / 2
-                        val area = matrix.map(Rect(width / 2 - half, height / 2 - half, width / 2 + half, height / 2 + half))
+                        (val left, val top, val right, val bottom) = matrix.map(Rect(width / 2 - half, height / 2 - half, width / 2 + half, height / 2 + half))
 
-                        Rect((area.left - crop.left) / crop.width, (area.top - crop.top) / crop.height, (area.right - crop.left) / crop.width, (area.bottom - crop.top) / crop.height)
+                        Rect((left - crop.left) / crop.width, (top - crop.top) / crop.height, (right - crop.left) / crop.width, (bottom - crop.top) / crop.height)
                             .intersect(Rect(0f, 0f, 1f, 1f))
                             .takeUnless(Rect::isEmpty)
                     }
@@ -78,19 +76,13 @@ fun CameraPreview(config: CameraConfig, modifier: Modifier = Modifier, onCodeBou
         }
     }
 
-    val zoomState = rememberTransformableState { _, zoomChange, _, _ ->
-        if (zoomChange != 1f) {
-            config.setZoom(zoomChange)
-        }
-    }
-
     currentSurface?.let { surface ->
         CameraXViewfinder(
             surfaceRequest = surface,
             coordinateTransformer = coordinateTransformer,
+            isPinchToZoomEnabled = true,
             modifier = modifier
                 .onSizeChanged { viewSize = it }
-                .transformable(zoomState)
                 .pointerInput(config, coordinateTransformer) {
                     detectTapGestures(
                         onTap = { offset ->

@@ -1,10 +1,7 @@
 package ru.application.homemedkit.data
 
 import android.content.Context
-import androidx.room.AutoMigration
-import androidx.room.Database
-import androidx.room.Room
-import androidx.room.RoomDatabase
+import androidx.room.*
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.Dispatchers
@@ -41,6 +38,16 @@ abstract class MedicineDatabase : RoomDatabase() {
     abstract fun intakeDayDAO(): IntakeDayDAO
     abstract fun kitDAO(): KitDAO
     abstract fun takenDAO(): TakenDAO
+
+    suspend fun confirmIntake(takenId: Long) = withTransaction {
+        val dao = takenDAO()
+        (val medicine, val amount) = dao.getById(takenId) ?: return@withTransaction
+        val medicineId = medicine?.id ?: return@withTransaction
+
+        if (dao.setTakenInFullScreen(takenId, System.currentTimeMillis()) == 1) {
+            medicineDAO().intakeMedicine(medicineId, amount)
+        }
+    }
 
     companion object {
         @Volatile

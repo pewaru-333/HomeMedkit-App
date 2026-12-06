@@ -4,10 +4,6 @@ import android.app.Application
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
-import coil3.disk.DiskCache
-import coil3.disk.directory
-import coil3.memory.MemoryCache
-import coil3.request.CachePolicy
 import coil3.request.allowRgb565
 import coil3.request.crossfade
 import me.zhanghai.compose.preference.isDefaultPreferenceFlowAndroidLongSupportEnabled
@@ -37,27 +33,13 @@ class HomeMeds : Application(), SingletonImageLoader.Factory {
             CHANNEL_ID_INTAKES to channel_intakes_desc,
             CHANNEL_ID_PRE to channel_pre_desc,
             CHANNEL_ID_EXP to channel_exp_desc
-        ).forEach { (id, name) -> createNotificationChannel(id, name) }
+        ).forEach { [id, name] -> createNotificationChannel(id, name) }
     }
 
-    override fun newImageLoader(context: PlatformContext) = ImageLoader(context).newBuilder()
-        .components {
-            add(IconMapper(context))
-        }
-        .crossfade(200)
-        .memoryCachePolicy(CachePolicy.ENABLED)
-        .memoryCache {
-            MemoryCache.Builder()
-                .maxSizePercent(context, 0.25)
-                .build()
-        }
-        .diskCachePolicy(CachePolicy.ENABLED)
-        .diskCache {
-            DiskCache.Builder()
-                .maxSizeBytes(32 * 1024 * 1024L)
-                .directory(context.cacheDir)
-                .build()
-        }
+    override fun newImageLoader(context: PlatformContext) = ImageLoader.Builder(context)
+        .components { add(IconMapper(context)) }
+        .crossfade(true)
+        .diskCache(null)
         .allowRgb565(true)
         .build()
 }

@@ -9,9 +9,8 @@ import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.headers
 import io.ktor.client.statement.HttpResponse
 import io.ktor.http.HttpHeaders
+import io.ktor.http.Url
 import io.ktor.http.auth.HttpAuthHeader
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 
 fun AuthConfig.yandex(block: YandexAuthConfig.() -> Unit) {
     val config = YandexAuthConfig().apply(block)
@@ -28,7 +27,7 @@ fun AuthConfig.yandex(block: YandexAuthConfig.() -> Unit) {
 class YandexAuthConfig {
     var refreshTokens: suspend RefreshTokensParams.() -> BearerTokens? = { null }
     var loadTokens: suspend () -> BearerTokens? = { null }
-    var sendWithoutRequest: (HttpRequestBuilder) -> Boolean = { true }
+    var sendWithoutRequest: (Url) -> Boolean = { true }
     var realm: String? = null
 
     fun refreshTokens(block: suspend RefreshTokensParams.() -> BearerTokens?) {
@@ -43,17 +42,14 @@ class YandexAuthConfig {
 class YandexAuthProvider(
     private val refreshTokens: suspend RefreshTokensParams.() -> BearerTokens?,
     private val loadTokens: suspend () -> BearerTokens?,
-    private val sendWithoutRequestCallback: (HttpRequestBuilder) -> Boolean = { true },
+    private val sendWithoutRequestCallback: (Url) -> Boolean = { true },
     private val realm: String?
 ) : AuthProvider {
-    private val mutex = Mutex()
-    private var cachedToken: BearerTokens? = null
-
     @Deprecated("Please use sendWithoutRequest function instead", level = DeprecationLevel.ERROR)
     override val sendWithoutRequest: Boolean
-        get() = error("Deprecated")
+        get() = false
 
-    override fun sendWithoutRequest(request: HttpRequestBuilder) = sendWithoutRequestCallback(request)
+    override fun sendWithoutRequest(request: HttpRequestBuilder) = sendWithoutRequestCallback(request.url.build())
 
     override fun isApplicable(auth: HttpAuthHeader): Boolean {
         if (!auth.authScheme.equals("OAuth", ignoreCase = true)) return false
@@ -61,34 +57,25 @@ class YandexAuthProvider(
     }
 
     override suspend fun addRequestHeaders(request: HttpRequestBuilder, authHeader: HttpAuthHeader?) {
-        val token = mutex.withLock {
-            cachedToken ?: loadTokens().also { cachedToken = it }
-        } ?: return
+        if (!sendWithoutRequest(request) || request.attributes.contains(AuthCircuitBreaker)) return
+        val token = loadTokens() ?: return
 
         request.headers {
             val tokenValue = "OAuth ${token.accessToken}"
             if (contains(HttpHeaders.Authorization)) {
                 remove(HttpHeaders.Authorization)
             }
-            if (!request.attributes.contains(AuthCircuitBreaker)) {
-                append(HttpHeaders.Authorization, tokenValue)
-            }
+
+            append(HttpHeaders.Authorization, tokenValue)
         }
     }
 
     override suspend fun refreshToken(response: HttpResponse): Boolean {
-        return mutex.withLock {
-            val currentToken = cachedToken
+        if (!sendWithoutRequestCallback(response.call.request.url)) return false
 
-            val params = RefreshTokensParams(response.call.client, response, currentToken)
-            val newToken = refreshTokens(params)
+        val currentToken = loadTokens() ?: return false
+        val params = RefreshTokensParams(response.call.client, response, currentToken)
 
-            if (newToken != null) {
-                cachedToken = newToken
-                true
-            } else {
-                false
-            }
-        }
+        return refreshTokens(params) != null
     }
 }
